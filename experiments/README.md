@@ -16,6 +16,12 @@ matplotlib 3.10.0, seaborn 0.13.2, rpy2 3.6.4, Gurobi 13.0.1, R 4.5.2, gplsim 1.
 Run every command from this folder. Results are written to `results/`, figures to
 `figures/` and tables to `tables/`. No script overwrites an existing result file.
 
+The folders `results/`, `figures/` and `tables/`, and `data/framingham_carroll_1997_cleaned.csv`,
+already contain the outputs used in the paper, so the plotting commands can be run directly.
+To rerun a script, first move or delete its output files: the scripts stop if an output file
+already exists (the plotting scripts do overwrite the figures). CEs that reach the Gurobi time
+limit may differ between runs.
+
 ## Simulation study (sine-bump model)
 
 Figure 1 (`figures/exp1_paths_plots.pdf`):
