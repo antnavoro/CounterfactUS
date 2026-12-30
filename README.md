@@ -93,6 +93,41 @@ results = compute_counterfactuals(
 )
 ```
 
+If `prediction_threshold` is not given but the problem needs one, the median of the fitted values on the training data is used (with `plot_figures=True`, their 50th, 60th, 70th, 80th and 90th percentiles).
+
+### Range of the Single Index
+
+The parameter `index_extrapolation` sets how far the single index $u = x^\top \beta$ of the counterfactual may go outside the values seen in the training data:
+
+*   `"none"` (default): $u$ stays between the knots enclosing the index values of the training data.
+*   `"knots"`: $u$ may go up to the outermost knots of the spline basis.
+*   `"unbounded"`: $u$ has no bounds.
+
+Outside the range of the training data, the nonparametric curve is continued linearly, as in the predictions of `mgcv`.
+
+### Numerical Tolerances
+
+The optimization problems are solved with Gurobi's default tolerances, which may let a counterfactual miss the prediction threshold by a small amount. If you need the threshold to be met more precisely, you can tighten them through `gurobi_params`, at the cost of longer solving times:
+
+```python
+results = compute_counterfactuals(
+    # ... data ...
+    gurobi_params={"FeasibilityTol": 1e-9, "IntFeasTol": 1e-9},
+)
+```
+
+## Output
+
+`compute_counterfactuals` returns a DataFrame with one row per query and parameter combination. Its main columns are:
+
+*   **Queries and counterfactuals:** `x0_<feature>`, `z0_<feature>` (query) and `x_cf_<feature>`, `z_cf_<feature>` (counterfactual), on the original scale of the data.
+*   **Predictions:** `y0` (prediction at the query), `y` (prediction at the counterfactual) and `theta` (linear predictor at the counterfactual).
+*   **Robustness:** `y_sqrt` (estimated standard error of `theta`), `robust_prediction` (lower confidence bound of the prediction at the given `confidence_level`) and `confidence` (estimated probability that the counterfactual satisfies the prediction threshold in the true model). They are computed when some robust counterfactual is requested (`confidence_level` above 0.5, or the `robust_prediction` and `confidence_level` objectives); otherwise `y_sqrt` and `confidence` are `NaN` and `robust_prediction` equals `y`. `confidence` also requires a prediction threshold.
+*   **Optimization:** `status` (Gurobi status code), `mipgap`, `cost` (distance to the query) and `l0` (number of changed features).
+*   **Fitted model:** `beta`, `gamma`, `knots` and `coefficients`.
+
+The reported values are computed from the counterfactual itself. The values of the corresponding variables of the optimization problem are given in `cost_model`, `l0_model`, `theta_model` and `y_sqrt_model`, so that any difference due to the solver tolerances can be seen.
+
 ## License
 
 MIT License
