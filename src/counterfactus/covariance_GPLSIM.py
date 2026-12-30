@@ -64,6 +64,47 @@ def get_link_derivatives(family_name, link_name):
         
     return phi, phi_prime, phi_prime_prime, psi_prime, psi_prime_prime
 
+def _coef_blocks(names, n_z):
+    """
+    Split the coefficient names of the fitted R model (model_r) into its three blocks.
+
+    mgcv::gam, gplsim and glm all order the coefficients as '(Intercept)', then the n_z linear
+    coefficients of Z, then (gam/gplsim only) the smooth basis coefficients 's(...).1', 's(...).2', ...
+    Raises if the names do not follow this layout.
+
+    Returns the slices of the linear coefficients (gamma) and of the smooth coefficients (alpha).
+    """
+    names = [str(nm) for nm in names]
+    ok = (len(names) >= 1 + n_z
+          and names[0] == "(Intercept)"
+          and not any(nm.startswith("s(") for nm in names[1:1 + n_z])
+          and all(nm.startswith("s(") for nm in names[1 + n_z:]))
+    if not ok:
+        raise ValueError(
+            "Unexpected coefficient layout of the fitted R model: expected '(Intercept)', "
+            f"{n_z} linear coefficient(s), then the smooth basis 's(...)', got {names}."
+        )
+    return slice(1, 1 + n_z), slice(1 + n_z, len(names))
+
+def model_coefficients(n_z):
+    """
+    Read the coefficients of the fitted R model (model_r) by name.
+
+    Returns (intercept, gamma, alpha): the intercept, the n_z linear coefficients of Z and the
+    smooth basis coefficients (empty for glm/constant models).
+    """
+    names = list(ro.r("names(model_r$coefficients)"))
+    coefs = np.array(ro.r("model_r$coefficients"), dtype=np.float64, copy=True)
+    sl_gamma, sl_alpha = _coef_blocks(names, n_z)
+    return float(coefs[0]), coefs[sl_gamma], coefs[sl_alpha]
+
+def _smooth_columns_of_lpmatrix(r_name, n_z):
+    """Columns of the R lpmatrix `r_name` that belong to the smooth basis, checked by name."""
+    lpmat = np.array(ro.r(r_name), dtype=np.float64, copy=True)
+    names = list(ro.r(f"colnames({r_name})"))
+    _, sl_alpha = _coef_blocks(names, n_z)
+    return lpmat[:, sl_alpha]
+
 def extract_H_and_derivatives(model_type, X, beta, n_z):
     """ Extract H, H', H'' evaluations on the single-index values for gplsim or gam """
     k = X.shape[0]
@@ -82,7 +123,6 @@ def extract_H_and_derivatives(model_type, X, beta, n_z):
         ro.r("lpmat <- predict(model_r, newdata=list(a=si_r, z=matrix(0, n_p_r, z_cols_r)), type='lpmatrix')")
         ro.r("lpmat_plus <- predict(model_r, newdata=list(a=si_plus_r, z=matrix(0, n_p_r, z_cols_r)), type='lpmatrix')")
         ro.r("lpmat_minus <- predict(model_r, newdata=list(a=si_minus_r, z=matrix(0, n_p_r, z_cols_r)), type='lpmatrix')")
-        start_col = 1 + n_z
         
     elif model_type == 'gam':
         if n_z > 0:
@@ -91,16 +131,14 @@ def extract_H_and_derivatives(model_type, X, beta, n_z):
             ro.r("lpmat <- predict(model_r, newdata=list(x_sm_r=si_r, X_lin=matrix(0, n_p_r, z_cols_r)), type='lpmatrix')")
             ro.r("lpmat_plus <- predict(model_r, newdata=list(x_sm_r=si_plus_r, X_lin=matrix(0, n_p_r, z_cols_r)), type='lpmatrix')")
             ro.r("lpmat_minus <- predict(model_r, newdata=list(x_sm_r=si_minus_r, X_lin=matrix(0, n_p_r, z_cols_r)), type='lpmatrix')")
-            start_col = 1 + n_z
         else:
             ro.r("lpmat <- predict(model_r, newdata=list(x_sm_r=si_r), type='lpmatrix')")
             ro.r("lpmat_plus <- predict(model_r, newdata=list(x_sm_r=si_plus_r), type='lpmatrix')")
             ro.r("lpmat_minus <- predict(model_r, newdata=list(x_sm_r=si_minus_r), type='lpmatrix')")
-            start_col = 1
             
-    H = np.array(ro.r("lpmat"), dtype=np.float64, copy=True)[:, start_col:]
-    H_plus = np.array(ro.r("lpmat_plus"), dtype=np.float64, copy=True)[:, start_col:]
-    H_minus = np.array(ro.r("lpmat_minus"), dtype=np.float64, copy=True)[:, start_col:]
+    H = _smooth_columns_of_lpmatrix("lpmat", n_z)
+    H_plus = _smooth_columns_of_lpmatrix("lpmat_plus", n_z)
+    H_minus = _smooth_columns_of_lpmatrix("lpmat_minus", n_z)
     
     H_prime = (H_plus - H_minus) / (2 * eps)
     H_prime_prime = (H_plus - 2 * H + H_minus) / (eps ** 2)
@@ -119,7 +157,6 @@ def get_H_analytic(model_type, knots_r, n_z, degree=3, points=500):
         ro.globalenv['si_r'] = ro.FloatVector(vals)
         
         ro.r("lpmat <- predict(model_r, newdata=list(a=si_r, z=matrix(0, n_p_r, z_cols_r)), type='lpmatrix')")
-        start_col = 1 + n_z
         
     elif model_type == 'gam':
         ro.globalenv['si_r'] = ro.FloatVector(vals)
@@ -127,12 +164,10 @@ def get_H_analytic(model_type, knots_r, n_z, degree=3, points=500):
             ro.globalenv['z_cols_r'] = ro.r('as.integer')(n_z)
             ro.globalenv['n_p_r'] = ro.r('as.integer')(points)
             ro.r("lpmat <- predict(model_r, newdata=list(x_sm_r=si_r, X_lin=matrix(0, n_p_r, z_cols_r)), type='lpmatrix')")
-            start_col = 1 + n_z
         else:
             ro.r("lpmat <- predict(model_r, newdata=list(x_sm_r=si_r), type='lpmatrix')")
-            start_col = 1
 
-    H = np.array(ro.r("lpmat"), dtype=np.float64, copy=True)[:, start_col:]
+    H = _smooth_columns_of_lpmatrix("lpmat", n_z)
     l_alpha = H.shape[1]
     
     H_analytic = {'knots': knots_r.tolist(), 'H': [], 'H_prime': [], 'H_prime_prime': []}
@@ -146,12 +181,149 @@ def get_H_analytic(model_type, knots_r, n_z, degree=3, points=500):
         
         H_analytic['H_prime'].append(coeffs_prime)
         H_analytic['H_prime_prime'].append(coeffs_prime_prime)
-        
+
+    intercept, _, alpha = model_coefficients(n_z)
+    if len(alpha) != l_alpha:
+        raise ValueError(f"The smooth has {l_alpha} basis functions but {len(alpha)} coefficients.")
+    H_analytic['intercept'] = intercept
+    H_analytic['alpha'] = alpha
+
     return H_analytic
 
-def compute_sandwich_covariance(model_type, X, Z, Y, beta, gamma, family_name, link_name, include_tau=False):
+def _unit_norm_chart(beta):
     """
-    Computes the sandwich covariance matrix universally for gplsim, gam, glm, and constant models.
+    Local parametrization of the unit sphere around beta, used to handle the constraint ||beta||_2 = 1.
+
+    If beta_1 != 0, it is the reparametrization of Yu et al. (2017, Appendix):
+    beta = sgn * (1, zeta) / sqrt(1 + ||zeta||^2), with sgn = sign(beta_1) and zeta = beta[1:] / beta[0].
+    Otherwise, an orthonormal basis of the tangent space at beta is used.
+
+    Returns J = d beta / d zeta^T, of shape (d, d-1), and a function that maps a vector g of
+    length d to sum_k g_k d^2 beta_k / (d zeta d zeta^T), of shape (d-1, d-1).
+    """
+    beta = np.asarray(beta, dtype=np.float64)
+    d = beta.size
+    if beta[0] != 0:
+        sgn = np.sign(beta[0])
+        zeta = beta[1:] / beta[0]
+        s = 1.0 + zeta @ zeta
+        e = np.concatenate([[1.0], zeta])
+        E = np.vstack([np.zeros((1, d - 1)), np.eye(d - 1)])
+        J = sgn * (E / np.sqrt(s) - np.outer(e, zeta) / s**1.5)
+
+        def curvature(g):
+            g = np.asarray(g, dtype=np.float64)
+            ge = g @ e
+            g_tail = g[1:]
+            C = (-(np.outer(g_tail, zeta) + np.outer(zeta, g_tail) + ge * np.eye(d - 1)) / s**1.5
+                 + 3.0 * ge * np.outer(zeta, zeta) / s**2.5)
+            return sgn * C
+    else:
+        u_svd, _, _ = np.linalg.svd(np.eye(d) - np.outer(beta, beta))
+        J = u_svd[:, :d - 1]
+
+        def curvature(g):
+            return -(np.asarray(g, dtype=np.float64) @ beta) * np.eye(d - 1)
+
+    return J, curvature
+
+def _sandwich_unit_norm_beta(hess_total, omega_meat, grad_mean, beta, l_alpha, k):
+    """
+    Sandwich covariance of (alpha, beta, gamma) under the constraint ||beta||_2 = 1, following
+    Yu et al. (2017): the sandwich formula is applied to the unconstrained parameter
+    (alpha, zeta, gamma), giving V_zeta, which is mapped back with the Jacobian J as J V_zeta J^T.
+    That matrix is singular (rank n_params - 1): its null space is the radial direction of beta.
+
+    Returns (J, V_zeta), with J of shape (n_params, n_params - 1) and V_zeta positive definite.
+
+    hess_total : Hessian of the (per-observation) penalized log-likelihood w.r.t. (alpha, beta, gamma)
+    omega_meat : average outer product of the per-observation estimating functions
+    grad_mean  : average estimating function (gradient of the penalized log-likelihood)
+    """
+    d = len(beta)
+    n_params = hess_total.shape[0]
+    J_beta, curvature = _unit_norm_chart(beta)
+
+    J = np.zeros((n_params, n_params - 1))
+    J[:l_alpha, :l_alpha] = np.eye(l_alpha)
+    J[l_alpha:l_alpha + d, l_alpha:l_alpha + d - 1] = J_beta
+    J[l_alpha + d:, l_alpha + d - 1:] = np.eye(n_params - l_alpha - d)
+
+    hess_red = J.T @ hess_total @ J
+    hess_red[l_alpha:l_alpha + d - 1, l_alpha:l_alpha + d - 1] += curvature(grad_mean[l_alpha:l_alpha + d])
+    meat_red = J.T @ omega_meat @ J
+
+    hess_red_inv = np.linalg.inv(hess_red)
+    sandwich_red = (1 / k) * hess_red_inv @ meat_red @ hess_red_inv.T
+    return J, 0.5 * (sandwich_red + sandwich_red.T)
+
+def compute_sandwich_covariance(model_type, X, Z, Y, beta, gamma, family_name, link_name, reparametrize_beta=True):
+    """
+    Sandwich covariance matrix of the parameters, for gplsim, gam, glm and constant models.
+
+    The parameters are ordered as (alpha, beta, intercept, gamma): the smooth basis coefficients
+    (gplsim/gam), the single-index direction (gplsim only), the intercept and the coefficients of Z.
+
+    For gplsim, if reparametrize_beta is True (default), the constraint ||beta||_2 = 1 is taken into
+    account as in Yu et al. (2017): the sandwich is computed for the unconstrained reparametrization
+    and mapped back with the Jacobian, so the result is singular (rank n_params - 1). If False, the
+    sandwich formula is applied directly to (alpha, beta, gamma), ignoring the constraint.
+
+    See compute_sandwich_factor for the factor used by the solver.
+    """
+    J, S = _sandwich_parts(model_type, X, Z, Y, beta, gamma, family_name, link_name, reparametrize_beta)
+    if J is None:
+        return S
+    cov = J @ S @ J.T
+    return 0.5 * (cov + cov.T)
+
+def compute_sandwich_factor(model_type, X, Z, Y, beta, gamma, family_name, link_name, reparametrize_beta=True):
+    """
+    Factor L of the sandwich covariance matrix, L @ L.T = compute_sandwich_covariance(...).
+
+    This is what the delta-method constraint of the solver uses: for the gradient V of the linear
+    predictor with respect to (alpha, beta, intercept, gamma), the estimated variance of the linear
+    predictor is V^T Sigma V = ||L^T V||^2.
+
+    For gplsim with reparametrize_beta=True, Sigma = J V_zeta J^T is singular, so L = J chol(V_zeta)
+    has shape (n_params, n_params - 1). Otherwise L = chol(Sigma) is square. Raises
+    numpy.linalg.LinAlgError if the matrix to factor is not numerically positive definite.
+    """
+    J, S = _sandwich_parts(model_type, X, Z, Y, beta, gamma, family_name, link_name, reparametrize_beta)
+    try:
+        L = np.linalg.cholesky(S)
+    except np.linalg.LinAlgError as err:
+        eig = np.linalg.eigvalsh(S)
+        raise np.linalg.LinAlgError(
+            f"The sandwich covariance matrix ({model_type}) is not numerically positive definite "
+            f"(eigenvalues from {eig[0]:.3e} to {eig[-1]:.3e}), so its Cholesky factor does not exist "
+            "and the robust counterfactuals cannot be computed for this model."
+        ) from err
+    return L if J is None else J @ L
+
+def _sandwich_parts(model_type, X, Z, Y, beta, gamma, family_name, link_name, reparametrize_beta=True):
+    """
+    Returns (J, S): the sandwich covariance is S if J is None, and J S J^T otherwise
+    (gplsim with the constraint ||beta||_2 = 1). S is the matrix that must be positive definite.
+    """
+    k = len(Y)
+    hess_total, omega_meat, grad_mean, l_alpha = _hessian_and_meat(
+        model_type, X, Z, Y, beta, gamma, family_name, link_name)
+
+    if model_type == 'gplsim' and reparametrize_beta:
+        return _sandwich_unit_norm_beta(hess_total, omega_meat, grad_mean, beta, l_alpha, k)
+
+    fisher_inv = np.linalg.inv(hess_total)
+    sandwich_estimator = (1 / k) * fisher_inv @ omega_meat @ fisher_inv.T
+    return None, 0.5 * (sandwich_estimator + sandwich_estimator.T)
+
+def _hessian_and_meat(model_type, X, Z, Y, beta, gamma, family_name, link_name):
+    """
+    Hessian and meat of the sandwich, for the parameters (alpha, beta, intercept, gamma).
+
+    Returns (hess_total, omega_meat, grad_mean, l_alpha): the Hessian of the average penalized
+    log-likelihood, the average outer product of the per-observation estimating functions, the
+    average estimating function and the number of smooth coefficients.
     """
     k = len(Y)
     
@@ -165,15 +337,13 @@ def compute_sandwich_covariance(model_type, X, Z, Y, beta, gamma, family_name, l
         lambda_ = 0.0
         D = None
     
-    coefs = np.array(ro.r("model_r$coefficients"), dtype=np.float64, copy=True)
-    intercept = coefs[0]
     n_z = Z.shape[1] if Z is not None else 0
-    
-    if has_alpha:
-        alpha = coefs[1+n_z:]
-    else:
-        alpha = np.array([], dtype=np.float64)
-        
+    intercept, gamma_r, alpha = model_coefficients(n_z)
+    if not np.allclose(gamma_r, np.asarray(gamma, dtype=np.float64), rtol=1e-12, atol=0.0):
+        raise ValueError(f"gamma {list(gamma)} does not match the coefficients of the fitted R model {list(gamma_r)}.")
+    if has_alpha != (len(alpha) > 0):
+        raise ValueError(f"Model type '{model_type}' does not match the fitted R model ({len(alpha)} smooth coefficients).")
+
     if Z is not None:
         Z_ext = np.column_stack([np.ones(k), np.array(Z, dtype=np.float64, copy=True)])
         gamma_ext = np.concatenate([[intercept], np.array(gamma, dtype=np.float64, copy=True)])
@@ -194,7 +364,8 @@ def compute_sandwich_covariance(model_type, X, Z, Y, beta, gamma, family_name, l
     
     n_params = l_alpha + l_beta + l_gamma
     omega_meat = np.zeros((n_params, n_params))
-    
+    grad_sum = np.zeros(n_params)
+
     hess_alpha_alpha = np.zeros((l_alpha, l_alpha))
     hess_alpha_beta = np.zeros((l_alpha, l_beta))
     hess_alpha_gamma = np.zeros((l_alpha, l_gamma))
@@ -206,15 +377,13 @@ def compute_sandwich_covariance(model_type, X, Z, Y, beta, gamma, family_name, l
         theta_all = np.dot(H, alpha) + np.dot(Z_ext, gamma_ext)
     else:
         theta_all = np.dot(Z_ext, gamma_ext)
-        
-    tau = 1.0
-    if include_tau:
-        if family_name == 'gaussian':
-            y_pred = np.array(ro.r("predict(model_r, type='response')"))
-            sigma2 = np.sum((Y - y_pred)**2) / max(1, k - n_params)
-            tau = 1.0 / sigma2
-        else:
-            tau = 1.0
+
+    # The linear predictor rebuilt from (H, alpha, intercept, gamma) must be R's one: this checks
+    # that every coefficient is paired with its own basis function / column.
+    theta_r = np.array(ro.r("predict(model_r, type='link')"), dtype=np.float64).ravel()
+    max_diff = np.max(np.abs(theta_all - theta_r))
+    if max_diff > 1e-6 * max(1.0, np.max(np.abs(theta_r))):
+        raise ValueError(f"The linear predictor rebuilt from the coefficients differs from R's by up to {max_diff:.3e}.")
 
     phi_all = phi(theta_all)
     phi_prime_all = phi_prime(theta_all)
@@ -258,10 +427,11 @@ def compute_sandwich_covariance(model_type, X, Z, Y, beta, gamma, family_name, l
         grad_i = np.concatenate(grad_i_parts)
         
         omega_meat += (1 / k) * np.outer(grad_i, grad_i)
+        grad_sum += grad_i
         
         term1 = -psi_prime_prime_i * (phi_prime_i ** 2)
         term2 = (y_i - psi_prime_i) * phi_prime_prime_i
-        term3 = (y_i - psi_prime_i) * (phi_prime_i ** 2)
+        term3 = (y_i - psi_prime_i) * phi_prime_i
         
         if has_alpha:
             hess_alpha_alpha += (1 / k) * (term1 * np.outer(grad_alpha_i, grad_alpha_i) + term2 * np.outer(grad_alpha_i, grad_alpha_i))
@@ -300,13 +470,4 @@ def compute_sandwich_covariance(model_type, X, Z, Y, beta, gamma, family_name, l
     
     hess_total = np.block(blocks)
     
-    if include_tau:
-        hess_total = tau * hess_total
-        omega_meat = tau * omega_meat
-    
-    fisher_inv = np.linalg.inv(hess_total)
-
-
-    sandwich_estimator = (1 / k) * fisher_inv @ omega_meat @ fisher_inv.T
-    
-    return sandwich_estimator
+    return hess_total, omega_meat, grad_sum / k, l_alpha

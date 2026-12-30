@@ -48,6 +48,10 @@ DEFAULT_POINTS = 500
 # R -> Python conversion helper.
 # ---------------------------------------------------------------------------
 
+def default_link(family_name: str) -> str:
+    """Name of the default link of an R family, e.g. 'logit' for binomial."""
+    return str(ro.r(f"{family_name}()$link")[0])
+
 def _r_to_array(r_obj) -> np.ndarray:
     """Convert an R vector to a 1-D numpy array."""
     return np.array(r_obj).ravel()
@@ -76,7 +80,7 @@ def _fit_piecewise_from_grid(t_grid, eta_grid, knots_full, degree=3):
 # ---------------------------------------------------------------------------
 
 def _fit_constant(X, Z, Y, family_name, link_name, robustness=False) -> tuple:
-    """Fit g(mu) = beta_0 via glm(Y ~ 1). Returns (beta=[], gamma=[], knots, coeffs, y_pred_r[, cov_matrix, H_analytic])."""
+    """Fit g(mu) = beta_0 via glm(Y ~ 1). Returns (beta=[], gamma=[], knots, coeffs, y_pred_r[, cov_factor, H_analytic])."""
     ro.globalenv["Y_r"] = ro.FloatVector(Y)
     ro.r(f'fam_r <- {family_name}(link="{link_name}")')
     ro.r("model_r <- glm(Y_r ~ 1, family=fam_r)")
@@ -86,9 +90,9 @@ def _fit_constant(X, Z, Y, family_name, link_name, robustness=False) -> tuple:
     # Trivial constant function: one segment over (-inf, +inf)
     
     if robustness:
-        from .covariance_GPLSIM import compute_sandwich_covariance
-        cov_matrix = compute_sandwich_covariance('constant', X, Z, Y, np.array([]), np.array([]), family_name, link_name)
-        return np.array([]), np.array([]), [-np.inf, np.inf], [[intercept]], y_pred_r, cov_matrix, None
+        from .covariance_GPLSIM import compute_sandwich_factor
+        cov_factor = compute_sandwich_factor('constant', X, Z, Y, np.array([]), np.array([]), family_name, link_name)
+        return np.array([]), np.array([]), [-np.inf, np.inf], [[intercept]], y_pred_r, cov_factor, None
         
     return np.array([]), np.array([]), [-np.inf, np.inf], [[intercept]], y_pred_r
 
@@ -98,7 +102,7 @@ def _fit_constant(X, Z, Y, family_name, link_name, robustness=False) -> tuple:
 # ---------------------------------------------------------------------------
 
 def _fit_glm(X, Z, Y, family_name, link_name, robustness=False) -> tuple:
-    """Fit a GLM with Z as linear predictors. Returns (beta=[], gamma, knots, coeffs, y_pred_r[, cov_matrix, H_analytic])."""
+    """Fit a GLM with Z as linear predictors. Returns (beta=[], gamma, knots, coeffs, y_pred_r[, cov_factor, H_analytic])."""
     k = Z.shape[0]
 
     ro.globalenv["Y_r"]   = ro.FloatVector(Y)
@@ -113,9 +117,9 @@ def _fit_glm(X, Z, Y, family_name, link_name, robustness=False) -> tuple:
     
     gamma = coefs[1:]
     if robustness:
-        from .covariance_GPLSIM import compute_sandwich_covariance
-        cov_matrix = compute_sandwich_covariance('glm', X, Z, Y, np.array([]), gamma, family_name, link_name)
-        return np.array([]), gamma, [-np.inf, np.inf], [[coefs[0]]], y_pred_r, cov_matrix, None
+        from .covariance_GPLSIM import compute_sandwich_factor
+        cov_factor = compute_sandwich_factor('glm', X, Z, Y, np.array([]), gamma, family_name, link_name)
+        return np.array([]), gamma, [-np.inf, np.inf], [[coefs[0]]], y_pred_r, cov_factor, None
         
     return np.array([]), gamma, [-np.inf, np.inf], [[coefs[0]]], y_pred_r
 
@@ -124,11 +128,11 @@ def _fit_glm(X, Z, Y, family_name, link_name, robustness=False) -> tuple:
 # Case 3: GAM with a single univariate smooth
 # ---------------------------------------------------------------------------
 
-def _fit_gam_single(X, Z, Y, family_name, link_name, points=DEFAULT_POINTS, robustness=False, include_tau=False, spline_degree=None, num_knots=None, spline_basis="ps", smooth_method="GCV.Cp") -> tuple:
+def _fit_gam_single(X, Z, Y, family_name, link_name, points=DEFAULT_POINTS, robustness=False, spline_degree=None, num_knots=None, spline_basis="ps", smooth_method="GCV.Cp") -> tuple:
     """
     Fit g(mu) = eta(x) [+ Z gamma] via mgcv::gam with one smooth term.
     X must have exactly 1 column (the smooth variable).
-    Returns (beta=[1.0], gamma, knots, coeffs, y_pred_r[, cov_matrix, H_analytic]).
+    Returns (beta=[1.0], gamma, knots, coeffs, y_pred_r[, cov_factor, H_analytic]).
 
     Skip condition: if the smooth variable has fewer than 10 unique values
     (binary/near-discrete) a smooth is not meaningful; raises ValueError.
@@ -196,10 +200,10 @@ def _fit_gam_single(X, Z, Y, family_name, link_name, points=DEFAULT_POINTS, robu
     y_pred_r = _r_to_array(ro.r("predict(model_r, type='response')"))
     
     if robustness:
-        from .covariance_GPLSIM import compute_sandwich_covariance, get_H_analytic
-        cov_matrix = compute_sandwich_covariance('gam', X, Z, Y, beta, gamma, family_name, link_name, include_tau=include_tau)
-        H_analytic = get_H_analytic('gam', knots_r, n_lin, points=points)
-        return beta, gamma, knots, coeffs, y_pred_r, cov_matrix, H_analytic
+        from .covariance_GPLSIM import compute_sandwich_factor, get_H_analytic
+        cov_factor = compute_sandwich_factor('gam', X, Z, Y, beta, gamma, family_name, link_name)
+        H_analytic = get_H_analytic('gam', knots_r, n_lin, degree=fit_degree, points=points)
+        return beta, gamma, knots, coeffs, y_pred_r, cov_factor, H_analytic
         
     return beta, gamma, knots, coeffs, y_pred_r
 
@@ -208,11 +212,11 @@ def _fit_gam_single(X, Z, Y, family_name, link_name, points=DEFAULT_POINTS, robu
 # Case 4: GPLSIM  (two or more single-index components)
 # ---------------------------------------------------------------------------
 
-def _fit_gplsim(X, Z, Y, family_name, link_name, user_init=None, points=DEFAULT_POINTS, robustness=False, include_tau=False, spline_degree=None, num_knots=None, spline_basis="ps", smooth_method="GCV.Cp") -> tuple:
+def _fit_gplsim(X, Z, Y, family_name, link_name, user_init=None, points=DEFAULT_POINTS, robustness=False, spline_degree=None, num_knots=None, spline_basis="ps", smooth_method="GCV.Cp") -> tuple:
     """
     Fit g(mu) = eta(beta^T X) [+ Z gamma] via the gplsim R package.
     X is the single-index matrix (2+ columns); Z is the optional linear part.
-    Returns (beta, gamma, knots, coeffs, y_pred_r[, cov_matrix, H_analytic]).
+    Returns (beta, gamma, knots, coeffs, y_pred_r[, cov_factor, H_analytic]).
 
     Passing Z=NULL explicitly prevents R's lazy-evaluation 'promise' crash.
 
@@ -263,13 +267,13 @@ def _fit_gplsim(X, Z, Y, family_name, link_name, user_init=None, points=DEFAULT_
         )
         ro.r(
             f'model_r <- gplsim(Y_r, X_si_r, Z=X_lin_r, family=fam_r, '
-            f'bs="{spline_basis}", method="{smooth_method}"{extra_args}{user_init_arg})'
+            f'bs="{spline_basis}", smooth_selection="{smooth_method}"{extra_args}{user_init_arg})'
         )
     else:
         # Z=NULL prevents R's lazy-evaluation 'promise already under evaluation' crash.
         ro.r(
             f'model_r <- gplsim(Y_r, X_si_r, Z=NULL, family=fam_r, '
-            f'bs="{spline_basis}", method="{smooth_method}"{extra_args}{user_init_arg})'
+            f'bs="{spline_basis}", smooth_selection="{smooth_method}"{extra_args}{user_init_arg})'
         )
 
     # --- Extract beta (single-index direction) and gamma (linear coefficients) ---
@@ -307,14 +311,11 @@ def _fit_gplsim(X, Z, Y, family_name, link_name, user_init=None, points=DEFAULT_
     knots, coeffs = _fit_piecewise_from_grid(vals, etas, knots_r, degree=fit_degree)
     
     if robustness:
-        from .covariance_GPLSIM import compute_sandwich_covariance, get_H_analytic
-        cov_matrix = compute_sandwich_covariance('gplsim', X, Z, Y, beta, gamma, family_name, link_name, include_tau=include_tau)
+        from .covariance_GPLSIM import compute_sandwich_factor, get_H_analytic
+        cov_factor = compute_sandwich_factor('gplsim', X, Z, Y, beta, gamma, family_name, link_name)
         n_lin = Z.shape[1] if has_z else 0
-        H_analytic = get_H_analytic('gplsim', knots_r, n_lin, points=points)
-        all_coefs = _r_to_array(ro.r("model_r$coefficients"))
-        H_analytic['intercept'] = float(all_coefs[0])
-        H_analytic['alpha'] = all_coefs[1+n_z:]
-        return beta, gamma, knots, coeffs, y_pred_r, cov_matrix, H_analytic
+        H_analytic = get_H_analytic('gplsim', knots_r, n_lin, degree=fit_degree, points=points)
+        return beta, gamma, knots, coeffs, y_pred_r, cov_factor, H_analytic
         
     return beta, gamma, knots, coeffs, y_pred_r
 
@@ -332,7 +333,6 @@ def fit_gplsim_loglik(
     user_init   : Optional[np.ndarray | list] = None,
     points      : int = DEFAULT_POINTS,
     robustness  : bool = False,
-    include_tau : bool = False,
     spline_degree: Optional[int] = None,
     num_knots: Optional[int] = None,
     spline_basis: str = "ps",
@@ -357,11 +357,10 @@ def fit_gplsim_loglik(
                   or None / shape (k, 0) if absent.
     Y           : (k,) array of responses
     family_name : R family string, e.g. "binomial", "gaussian", "poisson"
-    link_name   : R link string,   e.g. "logit", "identity", "log"
+    link_name   : R link string,   e.g. "logit", "identity", "log"; None for the default link of the family
     user_init   : optional initial direction vector for GPLSIM (length n_si)
     points      : number of grid points for the eta prediction curve
     robustness  : bool (Whether to compute and return sandwich covariance and analytic H)
-    include_tau : bool (Whether to include scale parameter tau in covariance, e.g. for gaussian)
     spline_degree : int (Degree of the polynomial piece fit, defaults to 3)
     num_knots   : int (Number of spline basis knots, k in mgcv/gplsim)
 
@@ -374,11 +373,16 @@ def fit_gplsim_loglik(
     coeffs : list[list]  — polynomial coefficients per segment (ascending degree)
                            eta(u) = sum(c_k * u**k) on each interval
     y_pred_r : np.ndarray — fitted predictions on the training data
-    cov_matrix : np.ndarray (only if robustness=True) — Sandwich covariance matrix
+    cov_factor : np.ndarray (only if robustness=True) — factor L of the sandwich covariance matrix
+                 Sigma of (alpha, beta, intercept, gamma), Sigma = L @ L.T (see
+                 covariance_GPLSIM.compute_sandwich_factor). For a GPLSIM, Sigma is singular
+                 because ||beta|| = 1, and L has one column fewer than rows.
     H_analytic : dict or None (only if robustness=True) — Analytic derivatives of the spline
     """
     Y = np.asarray(Y, dtype=float)
     k = Y.shape[0]
+    if link_name is None:
+        link_name = default_link(family_name)
 
     # Normalise X and Z: None or 0-column arrays both mean "absent".
     def _prep(arr):
@@ -401,8 +405,8 @@ def fit_gplsim_loglik(
     elif not has_x:
         res = _fit_glm(X, Z, Y, family_name, link_name, robustness)
     elif n_si == 1:
-        res = _fit_gam_single(X, Z, Y, family_name, link_name, points, robustness, include_tau, spline_degree, num_knots, spline_basis, smooth_method)
+        res = _fit_gam_single(X, Z, Y, family_name, link_name, points, robustness, spline_degree, num_knots, spline_basis, smooth_method)
     else:
-        res = _fit_gplsim(X, Z, Y, family_name, link_name, user_init, points, robustness, include_tau, spline_degree, num_knots, spline_basis, smooth_method)
+        res = _fit_gplsim(X, Z, Y, family_name, link_name, user_init, points, robustness, spline_degree, num_knots, spline_basis, smooth_method)
 
     return res

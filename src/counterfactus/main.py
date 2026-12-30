@@ -15,7 +15,7 @@ import pandas as pd
 import rpy2.robjects as robjects
 from typing import Optional, Union, List, Dict, Tuple
 
-from .fit_GPLSIM import fit_gplsim_loglik
+from .fit_GPLSIM import fit_gplsim_loglik, default_link
 from .solver import GPLSIM_CE
 
 DEFAULT_WEIGHTS = True
@@ -122,6 +122,11 @@ def _preprocess_and_infer_types(data: Optional[Union[pd.DataFrame, np.ndarray]],
     return new_df, new_col_names, var_types, dropped_cats, mappings
 
 def _align_query(query_data, base_col_names, base_df, mappings):
+    """
+    Encode the queries (x0s or z0s) as the data: same columns, binary mappings and one-hot dummies.
+    Raises if a query has a column that is not in the data, lacks one, has a value of a binary or
+    categorical variable that is not in the data, or has missing values.
+    """
     if query_data is None:
         return None
     
@@ -134,30 +139,52 @@ def _align_query(query_data, base_col_names, base_df, mappings):
                 query_data = pd.DataFrame([query_data], columns=base_col_names)
             else:
                 query_data = pd.DataFrame(query_data, columns=base_col_names)
+
+    unknown = [str(c) for c in query_data.columns if str(c) not in mappings]
+    if unknown:
+        raise ValueError(f"The queries have column(s) {unknown} that are not in the data (columns: {list(mappings)}).")
         
     q_df = pd.DataFrame(index=query_data.index)
     
     for col in query_data.columns:
         col_str = str(col)
-        if col_str not in mappings:
-            continue
         mapping = mappings[col_str]
         series = query_data[col]
         
         if mapping['type'] == 'numeric':
             q_df[col_str] = series.astype(float)
         elif mapping['type'] == 'binary':
-            # Use the saved mapping; fallback to 0.0 if not found
-            q_df[col_str] = series.map(mapping['map']).fillna(0.0)
+            mapped = series.map(mapping['map'])
+            if mapped.isna().any():
+                raise ValueError(f"Value(s) {list(series[mapped.isna()].unique())} of '{col_str}' in the queries are not in the data (values: {list(mapping['map'])}).")
+            q_df[col_str] = mapped.astype(float)
         elif mapping['type'] == 'onehot':
+            prefix_len = len(col_str) + len("__cat_")
+            categories = [c[prefix_len:] for c in mapping['all_columns']]
+            values = series.astype(str)
+            unseen = sorted(set(values) - set(categories))
+            if unseen:
+                raise ValueError(f"Categories {unseen} of '{col_str}' in the queries are not in the data (categories: {categories}).")
             for dummy_col in mapping['columns']:
-                cat_val = dummy_col[len(col_str) + 6:] # strip {col}__cat_
-                q_df[dummy_col] = (series.astype(str) == cat_val).astype(float)
-                
-    for c in base_df.columns:
-        if c not in q_df.columns:
-            q_df[c] = 0.0
-    return q_df[base_df.columns]
+                q_df[dummy_col] = (values == dummy_col[prefix_len:]).astype(float)
+
+    missing = [c for c in base_df.columns if c not in q_df.columns]
+    if missing:
+        raise ValueError(f"The queries lack the column(s) {missing} of the data.")
+    q_df = q_df[base_df.columns]
+    if q_df.isna().any().any():
+        raise ValueError("The queries have missing values (NaN).")
+    return q_df
+
+def _column_name(key, original_col_names, what):
+    """Column name for a key of a user dict: integers are positions among the original columns, anything else a name."""
+    if isinstance(key, (bool, np.bool_)):
+        raise TypeError(f"{what} key {key!r} must be a column name or an integer position, not a boolean.")
+    if isinstance(key, (int, np.integer)):
+        if 0 <= key < len(original_col_names):
+            return original_col_names[key]
+        raise IndexError(f"{what} index {key} out of bounds for original features (integer keys are positions; give the name as a string otherwise).")
+    return str(key)
 
 def _parse_weights(weights, col_names, original_col_names):
     """
@@ -191,24 +218,18 @@ def _parse_weights(weights, col_names, original_col_names):
     if isinstance(weights, dict):
         for key, val in weights.items():
             # If the key is an integer index, assume it maps to original features
-            if isinstance(key, int):
-                if 0 <= key < len(original_col_names):
-                    key = original_col_names[key]
-                else:
-                    raise IndexError(f"Weight index {key} out of bounds for original features.")
-            
-            if isinstance(key, str):
-                if key in col_names:
-                    idx = col_names.index(key)
-                    w_out[idx] = unpack(val)
-                else:
-                    found = False
-                    for i, c in enumerate(col_names):
-                        if c.startswith(f"{key}__cat_"):
-                            w_out[i] = unpack(val)
-                            found = True
-                    if not found:
-                        raise ValueError(f"Weight key '{key}' not found in columns or categorical groups.")
+            key = _column_name(key, original_col_names, "Weight")
+            if key in col_names:
+                idx = col_names.index(key)
+                w_out[idx] = unpack(val)
+            else:
+                found = False
+                for i, c in enumerate(col_names):
+                    if c.startswith(f"{key}__cat_"):
+                        w_out[i] = unpack(val)
+                        found = True
+                if not found:
+                    raise ValueError(f"Weight key '{key}' not found in columns or categorical groups.")
     else:
         raise TypeError("Weights must be None, a dict, or a list.")
         
@@ -248,24 +269,18 @@ def _parse_immutables(immutable, col_names, original_col_names):
         for key, val in immutable.items():
             val = bool(val)
                 
-            if isinstance(key, int):
-                if 0 <= key < len(original_col_names):
-                    key = original_col_names[key]
-                else:
-                    raise IndexError(f"Immutable index {key} out of bounds for original features.")
-            
-            if isinstance(key, str):
-                if key in col_names:
-                    idx = col_names.index(key)
-                    imm_out[idx] = val
-                else:
-                    found = False
-                    for i, c in enumerate(col_names):
-                        if c.startswith(f"{key}__cat_"):
-                            imm_out[i] = val
-                            found = True
-                    if not found:
-                        raise ValueError(f"Immutable key '{key}' not found in columns or categorical groups.")
+            key = _column_name(key, original_col_names, "Immutable")
+            if key in col_names:
+                idx = col_names.index(key)
+                imm_out[idx] = val
+            else:
+                found = False
+                for i, c in enumerate(col_names):
+                    if c.startswith(f"{key}__cat_"):
+                        imm_out[i] = val
+                        found = True
+                if not found:
+                    raise ValueError(f"Immutable key '{key}' not found in columns or categorical groups.")
     else:
         raise TypeError("immutable must be None, a list of strings, a list of booleans, or a dict.")
         
@@ -280,8 +295,10 @@ def _parse_bounds(bounds, col_names, original_col_names, mins=None, maxs=None):
     """
     Parses user-provided bounds and transforms them into a list of tuples: [(lb, ub), ...].
     Supports bounds as a list (matched by original features) or a dict.
-    If DEFAULT_BOUNDS is True, defaults to the natural bounds (mins, maxs).
+    If DEFAULT_BOUNDS is True, defaults to the natural bounds (mins, maxs), which are widened to
+    contain each query (see _bounds_including_query).
     Otherwise, defaults to [(None, None)] for all expanded features.
+    Returns the bounds and, for each column, whether its bound is the default one.
     """
     n = len(col_names)
     
@@ -289,9 +306,10 @@ def _parse_bounds(bounds, col_names, original_col_names, mins=None, maxs=None):
         b_out = [(float(mins[i]), float(maxs[i])) for i in range(n)]
     else:
         b_out = [(None, None) for _ in range(n)]
+    default_out = list(b_out)
     
     if bounds is None:
-        return b_out
+        return b_out, [True] * n
         
     def unpack(v):
         if v is None:
@@ -313,28 +331,35 @@ def _parse_bounds(bounds, col_names, original_col_names, mins=None, maxs=None):
 
     if isinstance(bounds, dict):
         for key, val in bounds.items():
-            if isinstance(key, int):
-                if 0 <= key < len(original_col_names):
-                    key = original_col_names[key]
-                else:
-                    raise IndexError(f"Bound index {key} out of bounds for original features.")
-            
-            if isinstance(key, str):
-                if key in col_names:
-                    idx = col_names.index(key)
-                    b_out[idx] = unpack(val)
-                else:
-                    found = False
-                    for i, c in enumerate(col_names):
-                        if c.startswith(f"{key}__cat_"):
-                            b_out[i] = unpack(val)
-                            found = True
-                    if not found:
-                        raise ValueError(f"Bound key '{key}' not found in columns or categorical groups.")
+            key = _column_name(key, original_col_names, "Bound")
+            if key in col_names:
+                idx = col_names.index(key)
+                b_out[idx] = unpack(val)
+            else:
+                found = False
+                for i, c in enumerate(col_names):
+                    if c.startswith(f"{key}__cat_"):
+                        b_out[i] = unpack(val)
+                        found = True
+                if not found:
+                    raise ValueError(f"Bound key '{key}' not found in columns or categorical groups.")
     else:
         raise TypeError("bounds must be None, a list, or a dict.")
         
-    return b_out
+    return b_out, [b_out[i] is default_out[i] for i in range(n)]
+
+
+def _bounds_including_query(bounds, is_default, query):
+    """Widen the default bounds (the range of the data) so that they contain the query."""
+    if query is None:
+        return bounds
+    out = []
+    for (lb, ub), default, v in zip(bounds, is_default, query):
+        if default:
+            lb = None if lb is None else min(lb, float(v))
+            ub = None if ub is None else max(ub, float(v))
+        out.append((lb, ub))
+    return out
 
 
 def _predict_initial(x0, z0, beta, gamma, knots, coeffs, family, link, X_mins, X_maxs, Z_mins, Z_maxs):
@@ -422,13 +447,14 @@ def compute_counterfactuals(
     A_z:            Optional[np.ndarray] = None,
     b:              Optional[np.ndarray] = None,
     confidence_level:   Optional[Union[float, List[float]]] = 0.5,
+    index_extrapolation: str = "none",
 
     # ── Output options
     output_csv:           Optional[str] = None,
     gurobi_verbose:       bool = False,
     gurobi_log:           bool = False,
     gurobi_params:        Optional[Dict] = None,
-    plot_figures:         bool = True,
+    plot_figures:         bool = False,
     use_zip_iteration:    bool = False,
     **kwargs,
 ) -> pd.DataFrame:
@@ -453,15 +479,20 @@ def compute_counterfactuals(
     immutable_z    : immutability constraints for Z; list of str, list of bool, or dict.
     bounds_x       : list of (lb, ub) bounds or dict for X; None entries = no bound.
     bounds_z       : list of (lb, ub) bounds or dict for Z; None entries = no bound.
-    A_x, A_z, b    : optional linear constraints A_x·x + A_z·z <= b.
+    A_x, A_z, b    : optional linear constraints A_x·x + A_z·z <= b, on the original scale of the (one-hot expanded) columns.
     col_names_X    : feature names for X.
     col_names_Z    : feature names for Z.
     confidence_level : confidence level(s) for robust constraints or objectives; scalar or list.
+    index_extrapolation : range of the single index u = x^T beta in the counterfactuals: 'none' (default),
+                     between the knots enclosing the index values of the training data; 'knots', up to the
+                     outermost knots of the spline basis; 'unbounded', with no bounds. Outside the training
+                     range, eta is continued linearly, as in the predictions of mgcv.
     output_csv     : path for results CSV (default: 'counterfactuals_results.csv').
     gurobi_verbose : print Gurobi log (default False).
     gurobi_log     : save per-solve Gurobi log files (default False).
     gurobi_params  : additional Gurobi parameters dict.
-    plot_figures  : generate and save figures (default True).
+    plot_figures  : generate and save figures (default False). If True, x0s, z0s, thresholds,
+                    objective, confidence_level and max_l0 are replaced by those of the figures.
     use_zip_iteration : if True, iterates lists concurrently; if False, takes their Cartesian product (default False).
     
 
@@ -497,6 +528,8 @@ def compute_counterfactuals(
     if kwargs:
         unexpected = ", ".join(repr(k) for k in kwargs.keys())
         raise TypeError(f"compute_counterfactuals() got unexpected keyword argument(s): {unexpected}")
+    if link is None:
+        link = default_link(family)
     import rpy2.rinterface_lib.callbacks
     import sys
     if r_verbose:
@@ -506,6 +539,16 @@ def compute_counterfactuals(
         rpy2.rinterface_lib.callbacks.consolewrite_print = lambda x: None
         rpy2.rinterface_lib.callbacks.consolewrite_warnerror = lambda x: None
 
+
+    # A vector (1-D array or Series) of n observations is a single column
+    if isinstance(X, pd.Series):
+        X = X.to_frame()
+    elif X is not None and np.ndim(X) == 1:
+        X = np.asarray(X).reshape(-1, 1)
+    if isinstance(Z, pd.Series):
+        Z = Z.to_frame()
+    elif Z is not None and np.ndim(Z) == 1:
+        Z = np.asarray(Z).reshape(-1, 1)
 
     if X is not None:
         if col_names_X is None:
@@ -522,6 +565,12 @@ def compute_counterfactuals(
                 n_z = Z.shape[1]
                 col_names_Z = [f"z{i}" for i in range(n_z)]
 
+    # Column names are handled as strings (e.g. integer column labels 0, 1, ... become '0', '1', ...)
+    for names in (col_names_X, col_names_Z):
+        if names is not None and len({str(c) for c in names}) != len(names):
+            raise ValueError(f"Column names must be distinct as strings, got {list(names)}.")
+    col_names_X = [str(c) for c in col_names_X] if col_names_X is not None else None
+    col_names_Z = [str(c) for c in col_names_Z] if col_names_Z is not None else None
     original_col_names_X = list(col_names_X) if col_names_X is not None else []
     original_col_names_Z = list(col_names_Z) if col_names_Z is not None else []
     
@@ -545,17 +594,37 @@ def compute_counterfactuals(
         var_types_X = inferred_types_X
     if var_types_Z is None:
         var_types_Z = inferred_types_Z
+    for name, types, cols, dropped in (("var_types_X", var_types_X, col_names_X, dropped_cats_X),
+                                       ("var_types_Z", var_types_Z, col_names_Z, dropped_cats_Z)):
+        types = list(types)
+        if len(types) != len(cols):
+            raise ValueError(f"{name} must have one entry per column after the one-hot encoding of the categorical "
+                             f"variables, {len(cols)}: {cols}; got {len(types)}.")
+        bad = [t for t in types if t not in ("binary", "integer", "continuous")]
+        if bad:
+            raise ValueError(f"{name} entries must be 'binary', 'integer' or 'continuous', got {bad}.")
+        prefixes = [d.split("__cat_")[0] + "__cat_" for d in dropped]
+        not_binary = [c for c, t in zip(cols, types) if any(c.startswith(pr) for pr in prefixes) and t != "binary"]
+        if not_binary:
+            raise ValueError(f"The one-hot columns {not_binary} must be 'binary' in {name}.")
+    var_types_X, var_types_Z = list(var_types_X), list(var_types_Z)
 
     # Align provided queries
     if x0s is not None:
         x0s = _align_query(x0s, original_col_names_X, X, mappings_X)
     if z0s is not None:
         z0s = _align_query(z0s, original_col_names_Z, Z, mappings_Z)
-        
-    # Keep track of original X index and query indices
-    X_orig_index = X.index if hasattr(X, 'index') else None
-    # Keep track of query indices for the output CSV
-    x0s_index = x0s.index if hasattr(x0s, 'index') else None
+    queries_given = x0s is not None or z0s is not None
+
+    # Keep track of the index of the data (X, or Z if there is no X) and of the queries (x0s, or z0s
+    # if there is no x0s), for the id_x0 column of the output
+    data_index = X.index if X is not None else (Z.index if Z is not None else None)
+    x0s_index = x0s.index if x0s is not None else (z0s.index if z0s is not None else None)
+
+    # Processed data on the original scale (after one-hot encoding, before normalization), from which
+    # the default queries are taken: the solver expects x0 and z0 on the original scale.
+    X_original_scale = np.asarray(X, dtype=float) if X is not None else None
+    Z_original_scale = np.asarray(Z, dtype=float) if Z is not None else None
 
     # Normalize X and Z to [0, 1] and keep track of mins and maxs
     X, X_mins, X_maxs = _normalize_df(X)
@@ -575,12 +644,14 @@ def compute_counterfactuals(
 
     if any(a < 0.5 or a >= 1.0 for a in confidence_level_list):
         raise ValueError("All confidence_level values must be in the range [0.5, 1)")
+    if index_extrapolation not in ("none", "knots", "unbounded"):
+        raise ValueError(f"index_extrapolation must be 'none', 'knots' or 'unbounded', got {index_extrapolation!r}.")
     
     objective_list = [objective] if isinstance(objective, str) else objective
     any_robust = any(a > 0.5 for a in confidence_level_list) or any(obj in ['robust_prediction', 'confidence_level'] for obj in objective_list)
     
     if any_robust:
-        beta, gamma, knots, coeffs, y_pred_r, cov_matrix, H_analytic = fit_gplsim_loglik(
+        beta, gamma, knots, coeffs, y_pred_r, cov_factor, H_analytic = fit_gplsim_loglik(
                 X=X, Z=Z, Y=Y,
                 family_name=family,
                 link_name=link,
@@ -603,27 +674,32 @@ def compute_counterfactuals(
                 spline_basis=spline_basis,
                 smooth_method=smooth_method
             )
-        cov_matrix, H_analytic = None, None
+        cov_factor, H_analytic = None, None
 
-    if x0s is None:
-        if y_pred_r is not None and len(y_pred_r) > 0:
-            s10_indices = []
-            for p in [10, 20, 30, 40, 50]:
-                val = np.percentile(y_pred_r, p)
-                idx = int(np.argmin(np.abs(y_pred_r - val)))
-                s10_indices.append(idx)
-            s10_unique = list(dict.fromkeys(s10_indices))
-            
-            x0s = X[s10_unique] if X is not None else None
-            z0s = Z[s10_unique] if Z is not None else None
-            
-            if X_orig_index is not None:
-                x0s_index = X_orig_index[s10_unique]
-            else:
-                x0s_index = s10_unique
-        else:
-            x0s = X.copy() if X is not None else None
-            z0s = Z.copy() if Z is not None else None
+    index_range = None
+    if X is not None and index_extrapolation != "knots":
+        u_train = np.asarray(X, dtype=float) @ np.asarray(beta, dtype=float)
+        tol = 1e-8 * (u_train.max() - u_train.min())
+        index_range = (max(k for k in knots if k <= u_train.min() + tol), min(k for k in knots if k >= u_train.max() - tol))
+
+    if not queries_given:
+        # Default queries: the observations whose fitted values are closest to the 10th, ..., 50th
+        # percentiles of the fitted values, on the original scale
+        s10_indices = []
+        for p in [10, 20, 30, 40, 50]:
+            val = np.percentile(y_pred_r, p)
+            idx = int(np.argmin(np.abs(y_pred_r - val)))
+            s10_indices.append(idx)
+        s10_unique = list(dict.fromkeys(s10_indices))
+
+        x0s = X_original_scale[s10_unique] if X_original_scale is not None else None
+        z0s = Z_original_scale[s10_unique] if Z_original_scale is not None else None
+        x0s_index = data_index[s10_unique] if data_index is not None else s10_unique
+    else:
+        if X is not None and x0s is None:
+            raise ValueError("z0s was given but x0s was not: give the queries for both X and Z.")
+        if Z is not None and z0s is None:
+            raise ValueError("x0s was given but z0s was not: give the queries for both X and Z.")
 
     # ---------------------------------------------------------
     # Sanity Checks
@@ -659,6 +735,10 @@ def compute_counterfactuals(
             A_x = np.zeros((len(b), len(col_names_X))).tolist()
         if A_z is None:
             A_z = np.zeros((len(b), len(col_names_Z))).tolist()
+        if len(A_x) != len(b) or len(A_z) != len(b):
+            raise ValueError(f"Number of rows of A_x ({len(A_x)}) and A_z ({len(A_z)}) does not match length of b ({len(b)}).")
+        if any(len(row) != len(col_names_X) for row in A_x) or any(len(row) != len(col_names_Z) for row in A_z):
+            raise ValueError(f"Rows of A_x must have length {len(col_names_X)} and rows of A_z length {len(col_names_Z)} (one-hot encoded columns).")
     elif A_x is not None or A_z is not None:
         raise ValueError("If you provide A_x or A_z, you must provide the rhs vector b.")
 
@@ -698,8 +778,8 @@ def compute_counterfactuals(
         weights_z = _parse_weights(weights_z, col_names_Z, original_col_names_Z)
     immutable_x = _parse_immutables(immutable_x, col_names_X, original_col_names_X)
     immutable_z = _parse_immutables(immutable_z, col_names_Z, original_col_names_Z)
-    bounds_x = _parse_bounds(bounds_x, col_names_X, original_col_names_X, X_mins, X_maxs)
-    bounds_z = _parse_bounds(bounds_z, col_names_Z, original_col_names_Z, Z_mins, Z_maxs)
+    bounds_x, default_bounds_x = _parse_bounds(bounds_x, col_names_X, original_col_names_X, X_mins, X_maxs)
+    bounds_z, default_bounds_z = _parse_bounds(bounds_z, col_names_Z, original_col_names_Z, Z_mins, Z_maxs)
 
     # ---------------------------------------------------------
     # Solver Execution Loop
@@ -719,7 +799,8 @@ def compute_counterfactuals(
     needs_target_overall = any(obj in ['distance', 'l0', 'confidence_level'] for obj in objective_list) or any(c > 0.5 for c in confidence_level_list)
     
     if prediction_threshold is None and needs_target_overall and y_pred_r is not None and len(y_pred_r) > 0:
-        prediction_threshold_list = [float(np.percentile(y_pred_r, p)) for p in [50, 60, 70, 80, 90]]
+        percentiles = [50, 60, 70, 80, 90] if plot_figures else [50]
+        prediction_threshold_list = [float(np.percentile(y_pred_r, p)) for p in percentiles]
     else:
         prediction_threshold_list = [prediction_threshold] if not isinstance(prediction_threshold, (list, tuple, np.ndarray)) else list(prediction_threshold)
         
@@ -843,7 +924,7 @@ def compute_counterfactuals(
             prob_summary.append(f"    - Changed features (L0) <= {l0}")
         if A_x is not None and A_z is not None and b is not None:
             prob_summary.append("    - Custom linear constraints")
-        has_custom_bounds = any(b != [None, None] for b in bounds_x) or any(b != [None, None] for b in bounds_z)
+        has_custom_bounds = not all(default_bounds_x) or not all(default_bounds_z)
         if has_custom_bounds:
             prob_summary.append("    - Custom feature bounds")
         if (immutable_x is not None and any(immutable_x)) or (immutable_z is not None and any(immutable_z)):
@@ -851,21 +932,20 @@ def compute_counterfactuals(
             
         print("\n".join(prob_summary))
         
-        if explicit_init_x is not None and explicit_init_z is not None:
-            current_init_x = explicit_init_x
-            current_init_z = explicit_init_z
-        elif USE_PREVIOUS_CF_AS_INIT and last_x_cf is not None and last_z_cf is not None:
-            current_init_x = last_x_cf
-            current_init_z = last_z_cf
+        # Warm start: the given initial values (for X and Z separately), else the previous
+        # counterfactual (if USE_PREVIOUS_CF_AS_INIT), else the query itself
+        if USE_PREVIOUS_CF_AS_INIT and last_x_cf is not None and last_z_cf is not None:
+            fallback_init_x, fallback_init_z = last_x_cf, last_z_cf
         else:
-            current_init_x = x0
-            current_init_z = z0
+            fallback_init_x, fallback_init_z = x0, z0
+        current_init_x = explicit_init_x if explicit_init_x is not None else fallback_init_x
+        current_init_z = explicit_init_z if explicit_init_z is not None else fallback_init_z
         
         if SAVE_TIME:
             start_time = time.time()
             
         # We use x0 and z0 as initial values for the solver
-        cost, prediction, l0_val, robust_pred, confidence_val, x_cf, z_cf, status, mipgap, theta_val, robust_theta, y_sqrt_val = GPLSIM_CE(
+        sol = GPLSIM_CE(
             beta=beta, gamma=gamma, knots=knots, coeffs=coeffs, 
             init_x=current_init_x, init_z=current_init_z, x0=x0, z0=z0, 
             family=family, link=link, prediction_threshold=current_p_t, distance_threshold=d_t, distance_metric=distance, max_l0=l0, 
@@ -875,17 +955,23 @@ def compute_counterfactuals(
             var_types_X=var_types_X, var_types_Z=var_types_Z, 
             dropped_cats_X=dropped_cats_X, dropped_cats_Z=dropped_cats_Z, 
             objective=obj, 
-            weights_x=weights_x, bounds_x=bounds_x, 
-            weights_z=weights_z, bounds_z=bounds_z, 
+            weights_x=weights_x, bounds_x=_bounds_including_query(bounds_x, default_bounds_x, x0),
+            weights_z=weights_z, bounds_z=_bounds_including_query(bounds_z, default_bounds_z, z0),
             A_x=A_x, A_z=A_z, b=b, 
-            confidence_level=current_confidence_level, cov_matrix=cov_matrix, H_analytic=H_analytic,
-            gurobi_verbose=gurobi_verbose, gurobi_params=gurobi_params, gurobi_log=gurobi_log
+            confidence_level=current_confidence_level, cov_factor=cov_factor, H_analytic=H_analytic,
+            gurobi_verbose=gurobi_verbose, gurobi_params=gurobi_params, gurobi_log=gurobi_log,
+            index_extrapolation=index_extrapolation, index_range=index_range
         )
         
         if SAVE_TIME:
             compute_time = time.time() - start_time
         
-        if status in [2, 9, 13] and x_cf is not None and z_cf is not None:
+        status, x_cf, z_cf = sol["status"], sol["x"], sol["z"]
+        found = x_cf is not None
+        cost = sol["cost"] if found else None
+        prediction = sol["prediction"] if found else None
+
+        if status in [2, 9, 13] and found:
             last_x_cf = x_cf
             last_z_cf = z_cf
     
@@ -896,20 +982,26 @@ def compute_counterfactuals(
             "id_x0": x0s_index[loop_i] if x0s_index is not None else loop_i,
             "y0": prediction_0,
             "y": prediction,
-            "robust_prediction": robust_pred,
-            "confidence": confidence_val,
+            "robust_prediction": sol["robust_prediction"] if found else None,
+            "confidence": sol["confidence"] if found else None,
             "prediction_threshold": current_p_t,
             "distance_threshold": d_t,
             "max_l0": l0,
-            "l0": l0_val,
+            "l0": sol["l0"] if found else None,
             "confidence_level": current_confidence_level,
             "objective": obj,
             "status": status,
             "cost": cost,
-            "mipgap": mipgap,
-            "theta": theta_val if x_cf is not None else np.nan,
-            "robust_theta": robust_theta if x_cf is not None else np.nan,
-            "y_sqrt": y_sqrt_val if x_cf is not None else np.nan,
+            "mipgap": sol["mipgap"],
+            "theta": sol["theta"] if found else np.nan,
+            "robust_theta": sol["robust_theta"] if found else np.nan,
+            # delta-method standard error of theta at the CE (NaN if the covariance was not estimated)
+            "y_sqrt": sol["s_hat"] if found else np.nan,
+            # values of the MIP variables (may have slack; see solver.GPLSIM_CE)
+            "cost_model": sol["cost_model"] if found else np.nan,
+            "l0_model": sol["l0_model"] if found else np.nan,
+            "theta_model": sol["theta_model"] if found else np.nan,
+            "y_sqrt_model": sol["y_sqrt_model"] if found and sol["y_sqrt_model"] is not None else np.nan,
             "beta": list(beta) if beta is not None else [],
             "gamma": list(gamma) if gamma is not None else [],
             "knots": list(knots) if knots is not None else [],
@@ -950,6 +1042,8 @@ def compute_counterfactuals(
         output_csv = "counterfactuals_results.csv"
         
     if output_csv != '':
+        if not output_csv.endswith('.csv'):
+            output_csv += '.csv'
         results_df.to_csv(output_csv, index=False)
         print(f"\nResults saved to {output_csv}")
     
